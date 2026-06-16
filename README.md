@@ -77,6 +77,30 @@ existing `config.yaml`); remember to publish each new port in `docker-compose.ym
 > If the API returns code `5003` ("app no longer supported"), set
 > `PROTON_APPVERSION` to a currently-accepted value and rerun.
 
+#### Session-token mode (when login hits a CAPTCHA)
+
+Proton's anti-abuse can block headless username/password logins with a CAPTCHA
+(error `9001`), which can't be solved from a CLI. Instead, reuse an existing
+browser session — this path uses **only the standard library** (no `proton-core`):
+
+1. Log in at <https://account.proton.me> in a browser.
+2. Open DevTools → **Network**, then open **ProtonVPN → Downloads (WireGuard
+   configuration)** to trigger an API request.
+3. Click any request and copy two request headers: `x-pm-uid` and `authorization`
+   (just the part after `Bearer `).
+
+```bash
+PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<token> \
+  uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
+```
+
+Run it on a network that isn't intercepting TLS (proton-core's pinning is bypassed
+here, so a corporate-MITM network would otherwise feed forged data).
+
+> Both networks bite: a TLS-inspecting corporate firewall breaks the pinned login,
+> while shared mobile-hotspot IPs tend to trigger the CAPTCHA. A residential
+> network usually avoids both — or use session-token mode from anywhere clean.
+
 Global settings:
 
 - `max_connections` — maximum simultaneous tunnels (default `3`).

@@ -11,12 +11,26 @@ reads is ProtonVPN's ``X25519PublicKey`` (a *server* key); your own
 ``client_private_key`` is left untouched — keep reusing the already-registered key
 from a dashboard WireGuard .conf.
 
-Usage:
+Usage (headless login):
     PROTON_USERNAME=you@example.com PROTON_PASSWORD=... \
         python tools/gen_config.py --countries de,pl,us --out config.yaml
 
-Dependencies: only `proton-core` (Proton's SRP auth + REST client). It is NOT
-installed by `uv sync`; see tools/requirements.txt for the install command.
+Usage (session-token mode — no proton-core, sidesteps CAPTCHA/2FA):
+    Proton's anti-abuse may block headless logins with a CAPTCHA. Instead, log in
+    at https://account.proton.me in a browser, open DevTools -> Network, visit
+    "ProtonVPN -> Downloads (WireGuard configuration)" to trigger an API call,
+    click any request and copy the request headers `x-pm-uid` and `authorization`
+    (the part after "Bearer "). Then:
+
+    PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<token> \
+        python tools/gen_config.py --countries de,pl,us --out config.yaml
+
+    This calls /vpn/logicals directly with stdlib only — run it on a network that
+    is not intercepting TLS.
+
+Dependencies: headless-login mode needs `proton-core` (Proton's SRP auth + REST
+client); it is NOT installed by `uv sync` (see tools/requirements.txt).
+Session-token mode needs no third-party packages.
 NOTE: the heavier `proton-vpn-api-core` is deliberately avoided — it is Linux-only
 (hard-depends on pygobject / proton-vpn-local-agent). We talk to /vpn/logicals
 directly instead, which works on macOS too.
@@ -51,6 +65,9 @@ DEFAULT_DNS = "10.2.0.1"
 # accepts; override via PROTON_APPVERSION if the API rejects it (code 5003).
 APPVERSION = os.environ.get("PROTON_APPVERSION", "Other")
 USER_AGENT = "vpn-proxy-config-gen/0.1"
+
+# VPN API endpoint used by session-token mode.
+LOGICALS_URL = "https://vpn-api.proton.me/vpn/logicals"
 
 # Small ISO-code -> display-name map for nicer `name:` values; falls back to the
 # server's ExitCountry when a code is missing.
@@ -200,6 +217,60 @@ async def _login_and_fetch(username: str, password: str, twofa_getter) -> list[d
     return data.get("LogicalServers", [])
 
 
+def _ssl_context():
+    """Default-verify SSL context, preferring certifi's CA bundle if available.
+
+    The uv standalone Python's default CA store can be incomplete; certifi (a
+    transitive proton-core dep, if installed) is a reliable fallback.
+    """
+    import ssl
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def fetch_logicals_with_token(uid: str, access_token: str) -> list[dict]:
+    """Fetch /vpn/logicals directly using an existing Proton session.
+
+    Uses only the standard library (no proton-core, no SRP, no CAPTCHA). The
+    caller supplies a UID + access token copied from a logged-in browser session.
+    Must run on a network that is not intercepting TLS.
+    """
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(LOGICALS_URL, headers={
+        "x-pm-uid": uid,
+        "Authorization": f"Bearer {access_token}",
+        "x-pm-appversion": APPVERSION,
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.protonmail.v1+json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        raise SystemExit(
+            f"/vpn/logicals returned HTTP {exc.code}: {body}\n"
+            "If 401/403, the UID/token is wrong or expired — re-copy them from a "
+            "fresh browser session. If 5003, set PROTON_APPVERSION."
+        )
+    except urllib.error.URLError as exc:
+        raise SystemExit(
+            f"could not reach {LOGICALS_URL}: {exc.reason}\n"
+            "Run on a network that is not intercepting TLS (not the corporate "
+            "FortiGate network)."
+        )
+
+    if data.get("Code") != 1000:
+        raise SystemExit(f"unexpected API response: {data}")
+    return data.get("LogicalServers", [])
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -216,11 +287,16 @@ def main(argv: list[str] | None = None) -> int:
     if not codes:
         raise SystemExit("no country codes given")
 
-    username = os.environ.get("PROTON_USERNAME") or input("Proton username: ")
-    password = os.environ.get("PROTON_PASSWORD") or getpass.getpass("Proton password: ")
-
-    logicals = asyncio.run(_login_and_fetch(
-        username, password, lambda: input("2FA code: ").strip()))
+    uid = os.environ.get("PROTON_UID")
+    access_token = os.environ.get("PROTON_ACCESS_TOKEN")
+    if uid and access_token:
+        # Session-token mode: skip headless login (and its CAPTCHA/2FA).
+        logicals = fetch_logicals_with_token(uid, access_token)
+    else:
+        username = os.environ.get("PROTON_USERNAME") or input("Proton username: ")
+        password = os.environ.get("PROTON_PASSWORD") or getpass.getpass("Proton password: ")
+        logicals = asyncio.run(_login_and_fetch(
+            username, password, lambda: input("2FA code: ").strip()))
 
     new_countries = build_countries(logicals, codes)
 
