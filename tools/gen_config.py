@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Generate / update config.yaml from the live ProtonVPN server list.
 
-Logs into Proton, fetches the WireGuard server list, picks the fastest server in
-each requested country, and writes ready-to-use ``countries:`` entries
-(``endpoint`` + ``server_public_key``) into config.yaml.
+Logs into Proton, fetches the WireGuard server list (`GET /vpn/logicals`), picks
+the fastest server in each requested country, and writes ready-to-use
+``countries:`` entries (``endpoint`` + ``server_public_key``) into config.yaml.
 
 This is a HOST-SIDE one-off tool. It is not part of the proxy container image and
 adds no runtime dependency to the service. The per-server WireGuard public key it
@@ -15,12 +15,14 @@ Usage:
     PROTON_USERNAME=you@example.com PROTON_PASSWORD=... \
         python tools/gen_config.py --countries de,pl,us --out config.yaml
 
-Install with uv (Proton packages live on their GitLab registry, not PyPI):
-    see tools/requirements.txt
+Dependencies: only `proton-core` (Proton's SRP auth + REST client). It is NOT
+installed by `uv sync`; see tools/requirements.txt for the install command.
+NOTE: the heavier `proton-vpn-api-core` is deliberately avoided — it is Linux-only
+(hard-depends on pygobject / proton-vpn-local-agent). We talk to /vpn/logicals
+directly instead, which works on macOS too.
 
-Caveat: the exact VPNSession construction can vary across library versions; the
-login helper below is isolated so it is easy to adapt if your installed version
-differs.
+If you hit a 5003 "app no longer supported" error, set PROTON_APPVERSION to a
+currently-accepted value.
 """
 from __future__ import annotations
 
@@ -37,16 +39,20 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app.config import Config, load_config  # noqa: E402
 
-# Default WireGuard UDP port for ProtonVPN. The client config endpoint advertises
-# this; 51820 is correct in practice and matches config.example.yaml.
+# Default WireGuard UDP port for ProtonVPN (matches config.example.yaml).
 DEFAULT_UDP_PORT = 51820
 
 # Tunnel address/DNS defaults (same values config.example.yaml ships with).
 DEFAULT_ADDRESS = "10.2.0.2/32"
 DEFAULT_DNS = "10.2.0.1"
 
+# Proton API identification. "Other" is the generic third-party app id Proton
+# accepts; override via PROTON_APPVERSION if the API rejects it (code 5003).
+APPVERSION = os.environ.get("PROTON_APPVERSION", "Other")
+USER_AGENT = "vpn-proxy-config-gen/0.1"
+
 # Small ISO-code -> display-name map for nicer `name:` values; falls back to the
-# server's exit_country when a code is missing.
+# server's ExitCountry when a code is missing.
 COUNTRY_NAMES = {
     "DE": "Germany", "PL": "Poland", "US": "United States", "GB": "United Kingdom",
     "NL": "Netherlands", "FR": "France", "CH": "Switzerland", "SE": "Sweden",
@@ -56,25 +62,60 @@ COUNTRY_NAMES = {
 }
 
 
-def server_to_country(code: str, logical, physical, port: int,
-                      udp_port: int = DEFAULT_UDP_PORT) -> dict:
-    """Map a (LogicalServer, PhysicalServer) pair to a CountryConfig-shaped dict.
+def pick_physical(logical: dict) -> dict:
+    """Return the first online physical server of a logical, else the first.
 
-    Pure function — takes duck-typed objects exposing ``exit_country`` (logical)
-    and ``entry_ip`` / ``x25519_pk`` (physical), so it is unit-testable with stubs.
+    ``logical`` is a raw /vpn/logicals entry; physical servers live under
+    ``Servers`` and an online server has ``Status == 1``.
+    """
+    servers = logical.get("Servers") or []
+    if not servers:
+        raise ValueError(f"logical server {logical.get('Name')!r} has no physical servers")
+    for s in servers:
+        if s.get("Status", 1) == 1:
+            return s
+    return servers[0]
+
+
+def server_to_country(code: str, logical: dict, physical: dict, port: int,
+                      udp_port: int = DEFAULT_UDP_PORT) -> dict:
+    """Map a (logical, physical) /vpn/logicals pair to a CountryConfig-shaped dict.
+
+    Pure function over plain dicts, so it is unit-testable without any network.
     """
     code = code.lower()
-    name = COUNTRY_NAMES.get(code.upper()) or getattr(logical, "exit_country", None) \
-        or code.upper()
+    name = COUNTRY_NAMES.get(code.upper()) or logical.get("ExitCountry") or code.upper()
     return {
         "code": code,
         "name": name,
         "port": port,
         "address": DEFAULT_ADDRESS,
         "dns": DEFAULT_DNS,
-        "endpoint": f"{physical.entry_ip}:{udp_port}",
-        "server_public_key": physical.x25519_pk,
+        "endpoint": f"{physical['EntryIP']}:{udp_port}",
+        "server_public_key": physical["X25519PublicKey"],
     }
+
+
+def fastest_in_country(logicals: list[dict], code: str) -> dict:
+    """Pick the best logical server for a country code (lowest Score = fastest)."""
+    target = code.upper()
+    matches = [l for l in logicals if (l.get("ExitCountry") or "").upper() == target]
+    online = [l for l in matches if l.get("Status", 1) == 1] or matches
+    if not online:
+        raise SystemExit(f"no ProtonVPN server found for country '{code}'")
+    # Proton's Score is "lower is better"; fall back to Load, then arbitrary.
+    online.sort(key=lambda l: l.get("Score", l.get("Load", float("inf"))))
+    return online[0]
+
+
+def build_countries(logicals: list[dict], codes: list[str]) -> list[dict]:
+    """Select the fastest server per code and map to country dicts (port filled later)."""
+    countries: list[dict] = []
+    for code in codes:
+        logical = fastest_in_country(logicals, code)
+        physical = pick_physical(logical)
+        countries.append(server_to_country(code, logical, physical, port=0))
+    return countries
 
 
 def merge_config(existing: dict | None, new_countries: list[dict]) -> dict:
@@ -114,46 +155,27 @@ def merge_config(existing: dict | None, new_countries: list[dict]) -> dict:
     return base
 
 
-def pick_physical(logical):
-    """Return the first enabled physical server of a logical, else the first."""
-    physicals = list(getattr(logical, "physical_servers", []) or [])
-    if not physicals:
-        raise ValueError("logical server has no physical servers")
-    for p in physicals:
-        if getattr(p, "enabled", True):
-            return p
-    return physicals[0]
+async def _login_and_fetch(username: str, password: str, twofa_getter) -> list[dict]:
+    """Authenticate to Proton and return the raw list of logical servers.
 
-
-async def _login_and_fetch(username: str, password: str, twofa_getter):
-    """Authenticate to Proton and return a fetched ServerList.
-
-    Isolated so the construction can be adapted per installed library version.
+    Uses only proton-core's Session (SRP auth + authenticated REST). Isolated so
+    the auth flow is easy to adapt if the installed library version differs.
     """
-    from proton.sso import ProtonSSO
-    from proton.vpn.session import VPNSession
+    from proton.session.api import Session
+    from proton.session.exceptions import ProtonAPI2FANeeded
 
-    sso = ProtonSSO()
-    session = sso.get_session(username, override_class=VPNSession)
+    session = Session(appversion=APPVERSION, user_agent=USER_AGENT)
+    if not await session.async_authenticate(username, password):
+        raise SystemExit("login failed (check username / password)")
 
-    result = await session.login(username, password)
-    if result.twofa_required:
-        result = await session.provide_2fa_code(twofa_getter())
-    if not result.success:
-        raise SystemExit("login failed (check credentials / 2FA code)")
+    try:
+        data = await session.async_api_request("/vpn/logicals")
+    except ProtonAPI2FANeeded:
+        if not await session.async_validate_2fa_code(twofa_getter()):
+            raise SystemExit("2FA validation failed")
+        data = await session.async_api_request("/vpn/logicals")
 
-    return await session.fetch_server_list()
-
-
-def build_countries(server_list, codes: list[str]) -> list[dict]:
-    """Select the fastest server per code and map to country dicts (port filled later)."""
-    countries: list[dict] = []
-    for code in codes:
-        logical = server_list.get_fastest_in_country(code.upper())
-        physical = pick_physical(logical)
-        # Port is a placeholder here; merge_config assigns the real one.
-        countries.append(server_to_country(code, logical, physical, port=0))
-    return countries
+    return data.get("LogicalServers", [])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -175,10 +197,10 @@ def main(argv: list[str] | None = None) -> int:
     username = os.environ.get("PROTON_USERNAME") or input("Proton username: ")
     password = os.environ.get("PROTON_PASSWORD") or getpass.getpass("Proton password: ")
 
-    server_list = asyncio.run(_login_and_fetch(
+    logicals = asyncio.run(_login_and_fetch(
         username, password, lambda: input("2FA code: ").strip()))
 
-    new_countries = build_countries(server_list, codes)
+    new_countries = build_countries(logicals, codes)
 
     out_path = Path(args.out)
     existing = None
@@ -197,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"wrote {out_path} with {len(merged['countries'])} countries")
     ports = ", ".join(str(c["port"]) for c in merged["countries"])
     print(f"reminder: publish these proxy ports in docker-compose.yml -> {ports}")
-    if "client_private_key" not in merged or not merged.get("client_private_key"):
+    if not merged.get("client_private_key"):
         print("note: set client_private_key (from a Proton dashboard WireGuard .conf) "
               "before starting the service")
     return 0

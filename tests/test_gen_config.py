@@ -1,8 +1,11 @@
 """Tests for the pure mapping/merge logic in tools/gen_config.py.
 
 No Proton libraries or network needed — the login/fetch path is isolated, so we
-exercise field mapping, port assignment, merge-preservation, and that the result
-validates against the project's own Config schema.
+exercise field mapping, country selection, port assignment, merge-preservation,
+and that the result validates against the project's own Config schema.
+
+Inputs are raw /vpn/logicals-shaped dicts (the API response), matching what the
+tool parses at runtime.
 
 Run:  python3 tests/test_gen_config.py
 """
@@ -21,55 +24,66 @@ from tools import gen_config as gc
 _KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 
-class StubPhysical:
-    def __init__(self, entry_ip, x25519_pk, enabled=True):
-        self.entry_ip = entry_ip
-        self.x25519_pk = x25519_pk
-        self.enabled = enabled
+def physical(entry_ip, status=1, key=_KEY):
+    return {"EntryIP": entry_ip, "X25519PublicKey": key, "Status": status}
 
 
-class StubLogical:
-    def __init__(self, exit_country, physicals):
-        self.exit_country = exit_country
-        self.physical_servers = physicals
+def logical(exit_country, servers, score=1.0, status=1, name="srv"):
+    return {"Name": name, "ExitCountry": exit_country, "Score": score,
+            "Status": status, "Servers": servers}
 
 
 def test_server_to_country() -> None:
-    logical = StubLogical("DE", [StubPhysical("1.2.3.4", _KEY)])
-    phys = gc.pick_physical(logical)
-    entry = gc.server_to_country("de", logical, phys, port=4201)
+    log = logical("DE", [physical("1.2.3.4")])
+    phys = gc.pick_physical(log)
+    entry = gc.server_to_country("de", log, phys, port=4201)
     assert entry["code"] == "de"
     assert entry["name"] == "Germany"            # from COUNTRY_NAMES
-    assert entry["endpoint"] == "1.2.3.4:51820"  # entry_ip + default UDP port
+    assert entry["endpoint"] == "1.2.3.4:51820"  # EntryIP + default UDP port
     assert entry["server_public_key"] == _KEY
     assert entry["address"] == "10.2.0.2/32"
     print("ok: server_to_country maps fields correctly")
 
 
 def test_name_falls_back_to_exit_country() -> None:
-    logical = StubLogical("Narnia", [StubPhysical("9.9.9.9", _KEY)])
-    entry = gc.server_to_country("xx", logical, gc.pick_physical(logical), port=0)
-    assert entry["name"] == "Narnia"
-    print("ok: name falls back to exit_country for unknown codes")
+    log = logical("ZZ", [physical("9.9.9.9")])
+    entry = gc.server_to_country("zz", log, gc.pick_physical(log), port=0)
+    assert entry["name"] == "ZZ"
+    print("ok: name falls back to ExitCountry for unknown codes")
 
 
-def test_pick_physical_prefers_enabled() -> None:
-    logical = StubLogical("PL", [
-        StubPhysical("1.1.1.1", _KEY, enabled=False),
-        StubPhysical("2.2.2.2", _KEY, enabled=True),
-    ])
-    assert gc.pick_physical(logical).entry_ip == "2.2.2.2"
-    print("ok: pick_physical prefers an enabled server")
+def test_pick_physical_prefers_online() -> None:
+    log = logical("PL", [physical("1.1.1.1", status=0), physical("2.2.2.2", status=1)])
+    assert gc.pick_physical(log)["EntryIP"] == "2.2.2.2"
+    print("ok: pick_physical prefers an online server")
+
+
+def test_fastest_in_country_lowest_score() -> None:
+    logicals = [
+        logical("DE", [physical("1.1.1.1")], score=9.0),
+        logical("DE", [physical("2.2.2.2")], score=0.1),
+        logical("PL", [physical("3.3.3.3")], score=0.2),
+    ]
+    best = gc.fastest_in_country(logicals, "de")
+    assert best["Servers"][0]["EntryIP"] == "2.2.2.2"
+    print("ok: fastest_in_country picks the lowest Score")
+
+
+def test_unknown_country_raises() -> None:
+    try:
+        gc.fastest_in_country([logical("DE", [physical("1.1.1.1")])], "xx")
+        assert False, "expected SystemExit"
+    except SystemExit:
+        pass
+    print("ok: unknown country raises SystemExit")
 
 
 def test_merge_fresh_assigns_sequential_ports() -> None:
-    new = [
-        gc.server_to_country("de", StubLogical("DE", [StubPhysical("1.1.1.1", _KEY)]),
-                             StubPhysical("1.1.1.1", _KEY), port=0),
-        gc.server_to_country("pl", StubLogical("PL", [StubPhysical("2.2.2.2", _KEY)]),
-                             StubPhysical("2.2.2.2", _KEY), port=0),
+    logicals = [
+        logical("DE", [physical("1.1.1.1")]),
+        logical("PL", [physical("2.2.2.2")]),
     ]
-    merged = gc.merge_config(None, new)
+    merged = gc.merge_config(None, gc.build_countries(logicals, ["de", "pl"]))
     ports = [c["port"] for c in merged["countries"]]
     assert ports == [4201, 4202], ports
     Config.model_validate(merged)  # must satisfy the real schema
@@ -88,15 +102,11 @@ def test_merge_preserves_existing_keys_and_ports() -> None:
              "endpoint": "old.de:51820", "server_public_key": _KEY},
         ],
     }
-    new = [
-        # de refreshed (new endpoint) — must keep port 4201
-        gc.server_to_country("de", StubLogical("DE", [StubPhysical("new.de", _KEY)]),
-                             StubPhysical("new.de", _KEY), port=0),
-        # us is brand new — next free port
-        gc.server_to_country("us", StubLogical("US", [StubPhysical("3.3.3.3", _KEY)]),
-                             StubPhysical("3.3.3.3", _KEY), port=0),
+    logicals = [
+        logical("DE", [physical("new.de")]),   # de refreshed -> keeps port 4201
+        logical("US", [physical("3.3.3.3")]),  # us is new -> next free port
     ]
-    merged = gc.merge_config(existing, new)
+    merged = gc.merge_config(existing, gc.build_countries(logicals, ["de", "us"]))
     by_code = {c["code"]: c for c in merged["countries"]}
 
     assert merged["max_connections"] == 5 and merged["idle_timeout"] == 300
@@ -111,7 +121,9 @@ def test_merge_preserves_existing_keys_and_ports() -> None:
 def main() -> None:
     test_server_to_country()
     test_name_falls_back_to_exit_country()
-    test_pick_physical_prefers_enabled()
+    test_pick_physical_prefers_online()
+    test_fastest_in_country_lowest_score()
+    test_unknown_country_raises()
     test_merge_fresh_assigns_sequential_ports()
     test_merge_preserves_existing_keys_and_ports()
     print("\nall gen_config tests passed")

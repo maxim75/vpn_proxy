@@ -15,9 +15,9 @@ dependencies = [
 # dependencies, it does not build/install the project itself.
 package = false
 
-# NOTE: the host-side config generator (tools/gen_config.py) needs
-# proton-vpn-api-core, which lives on Proton's GitLab package registry (not PyPI)
-# and so is intentionally NOT a project/locked dependency. Install it on top of
-# the synced environment when needed:
-#   uv pip install -r tools/requirements.txt \
-#     --extra-index-url https://__token__:<GITLAB_TOKEN>@gitlab.protontech.ch/api/v4/groups/777/-/packages/pypi/simple
+# NOTE: the host-side config generator (tools/gen_config.py) needs proton-core,
+# installed from Proton's GitHub (the PyPI name is an empty placeholder). It is
+# intentionally NOT a project/locked dependency. Install it on top of the synced
+# environment when needed:
+#   uv pip install -r tools/requirements.txt
+# See tools/requirements.txt for details (and the gpg binary requirement).
