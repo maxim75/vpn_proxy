@@ -1,0 +1,29 @@
+services:
+  vpn-proxy:
+    build: .
+    container_name: vpn-proxy
+    # CAP_NET_ADMIN: veth / WireGuard / routing.  CAP_SYS_ADMIN: network namespaces.
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    # `ip netns` remounts /sys inside each namespace; Docker's default AppArmor
+    # profile blocks that mount. Disabling AppArmor for this container allows it.
+    # (If your host still rejects it, replace cap_add + security_opt with
+    #  `privileged: true`, which is the heavier but always-works fallback.)
+    security_opt:
+      - apparmor=unconfined
+    devices:
+      - /dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      - "4200:4200"  
+      - "4201:4201"   
+      - "4202:4202"   
+      - "4203:4203"   
+      - "4204:4204"   
+      - "4205:4205"
+      # Add one published port per country you configure in config.yaml.
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+    restart: unless-stopped

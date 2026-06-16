@@ -1,0 +1,35 @@
+# ProtonVPN per-country HTTP proxy — example configuration.
+#
+# Copy to config.yaml and fill in real values from your ProtonVPN account.
+# Generate a WireGuard configuration in the Proton dashboard
+# (Account -> WireGuard configuration). From the downloaded .conf file:
+#   - [Interface] PrivateKey  -> client_private_key below
+#   - [Interface] Address     -> a country's `address`
+#   - [Peer] PublicKey        -> a country's `server_public_key`
+#   - [Peer] Endpoint         -> a country's `endpoint`
+#   - [Interface] DNS         -> a country's `dns`
+# A single client private key can be reused across servers/countries; you only
+# need the per-server endpoint + public key.
+
+max_connections: 3        # maximum simultaneous VPN tunnels
+idle_timeout: 120         # seconds a tunnel stays up after the last request
+api_port: 4200            # control REST API port
+
+client_private_key: "REPLACE_WITH_PROTON_WIREGUARD_PRIVATE_KEY"
+
+countries:
+  - code: de
+    name: Germany
+    port: 4201
+    address: 10.2.0.2/32
+    dns: 10.2.0.1
+    endpoint: "node-de-xx.protonvpn.net:51820"
+    server_public_key: "REPLACE_WITH_DE_SERVER_PUBLIC_KEY"
+
+  - code: pl
+    name: Poland
+    port: 4202
+    address: 10.2.0.2/32
+    dns: 10.2.0.1
+    endpoint: "node-pl-xx.protonvpn.net:51820"
+    server_public_key: "REPLACE_WITH_PL_SERVER_PUBLIC_KEY"

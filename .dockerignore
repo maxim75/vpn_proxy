@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.git/
+.venv/
+config.yaml
+README.md
