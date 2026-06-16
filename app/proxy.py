@@ -11,7 +11,7 @@ import asyncio
 import logging
 
 from .config import CountryConfig
-from .manager import ConnectionManager
+from .manager import CapacityError, ConnectionManager
 
 log = logging.getLogger("vpn_proxy.proxy")
 
@@ -63,34 +63,42 @@ class ProxyRouter:
             peer = writer.get_extra_info("peername")
             try:
                 conn = await self.manager.ensure(code)
+            except CapacityError as exc:
+                log.warning("all tunnels busy, refusing %s: %s", code, exc)
+                writer.close()
+                return
             except Exception as exc:
                 log.warning("could not bring up tunnel for %s: %s", code, exc)
                 writer.close()
                 return
 
+            # From here the refcount is held; release it on every exit path.
             try:
-                up_reader, up_writer = await asyncio.open_connection(
-                    conn.tunnel.proxy_host, conn.tunnel.proxy_port
-                )
-            except OSError as exc:
-                log.warning("could not reach egress proxy for %s: %s", code, exc)
-                writer.close()
-                return
+                try:
+                    up_reader, up_writer = await asyncio.open_connection(
+                        conn.tunnel.proxy_host, conn.tunnel.proxy_port
+                    )
+                except OSError as exc:
+                    log.warning("could not reach egress proxy for %s: %s", code, exc)
+                    writer.close()
+                    return
 
-            try:
-                await asyncio.gather(
-                    _pipe(reader, up_writer),
-                    _pipe(up_reader, writer),
-                )
-            except Exception:
-                log.debug("splice error for %s from %s", code, peer, exc_info=True)
+                try:
+                    await asyncio.gather(
+                        _pipe(reader, up_writer),
+                        _pipe(up_reader, writer),
+                    )
+                except Exception:
+                    log.debug("splice error for %s from %s", code, peer, exc_info=True)
+                finally:
+                    for w in (writer, up_writer):
+                        try:
+                            w.close()
+                        except OSError:
+                            pass
             finally:
-                for w in (writer, up_writer):
-                    try:
-                        w.close()
-                    except OSError:
-                        pass
-                # Reset the idle timer now that the request has finished.
-                await self.manager.touch(code)
+                # Release the in-flight refcount and reset the idle timer now
+                # that the request has finished.
+                await self.manager.release(conn)
 
         return handle
