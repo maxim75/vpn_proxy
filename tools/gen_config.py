@@ -30,6 +30,7 @@ import argparse
 import asyncio
 import getpass
 import os
+import platform
 import sys
 from pathlib import Path
 
@@ -161,6 +162,17 @@ async def _login_and_fetch(username: str, password: str, twofa_getter) -> list[d
     Uses only proton-core's Session (SRP auth + authenticated REST). Isolated so
     the auth flow is easy to adapt if the installed library version differs.
     """
+    # macOS: proton-core's ctypes SRP backend (_ctsrp) loads Apple's deprecated
+    # system libcrypto via ctypes.util.find_library('crypto'), which prints
+    # "loading libcrypto in an unsafe way" and *aborts* the process (so no config
+    # is ever written). proton-core's srp/__init__ already falls back to its
+    # pure-Python backend on `(ImportError, OSError)` — so make the _ctsrp import
+    # fail cleanly: a None entry in sys.modules turns `from . import _ctsrp` into
+    # an ImportError, before it can touch libcrypto. Must run before importing
+    # proton.session.* (which pulls in the srp package).
+    if platform.system() == "Darwin":
+        sys.modules.setdefault("proton.session.srp._ctsrp", None)
+
     from proton.session.api import Session
     from proton.session.exceptions import ProtonAPI2FANeeded
 
