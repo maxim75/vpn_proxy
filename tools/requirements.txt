@@ -1,0 +1,12 @@
+# Dependencies for tools/gen_config.py ONLY — not used by the proxy runtime.
+#
+# Proton publishes these on their GitLab package registry, NOT PyPI. Before
+# installing, point pip at the registry (see the lib's README):
+#
+#   pip config set global.index-url \
+#     https://__token__:<GITLAB_TOKEN>@gitlab.protontech.ch/api/v4/groups/777/-/packages/pypi/simple
+#
+# proton-vpn-api-core pulls proton-core (SRP auth + REST). It may also pull
+# PyGObject for its NetworkManager backend, which this tool does not exercise.
+proton-vpn-api-core
+PyYAML>=6.0
