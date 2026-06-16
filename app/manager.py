@@ -13,6 +13,10 @@ from .netns import NamespaceTunnel
 log = logging.getLogger("vpn_proxy.manager")
 
 
+class CapacityError(RuntimeError):
+    """Raised when no tunnel can be built because the pool is full and busy."""
+
+
 @dataclass
 class Connection:
     """A live tunnel plus its bookkeeping timestamps."""
@@ -21,6 +25,7 @@ class Connection:
     tunnel: NamespaceTunnel
     connected_at: float
     last_used_at: float
+    active: int = 0
 
     def as_dict(self) -> dict:
         now = time.time()
@@ -32,6 +37,7 @@ class Connection:
             "connected_at": self.connected_at,
             "last_used_at": self.last_used_at,
             "idle_seconds": round(now - self.last_used_at, 1),
+            "active": self.active,
             "healthy": self.tunnel.health_check(),
         }
 
@@ -63,23 +69,30 @@ class ConnectionManager:
         async with self._lock:
             return [c.as_dict() for c in self._conns.values()]
 
-    async def touch(self, code: str) -> None:
-        """Mark a tunnel as just-used (resets its idle timer), if still present."""
+    async def release(self, conn: Connection) -> None:
+        """Mark one in-flight request on ``conn`` as finished.
+
+        Decrements the active refcount and resets the idle timer so reaping only
+        starts after the *last* request on the tunnel completes. Takes the
+        Connection object (not the code) so a tunnel that was force-disconnected
+        and rebuilt under the same code can't have its fresh count corrupted.
+        """
         async with self._lock:
-            conn = self._conns.get(code)
-            if conn is not None:
-                conn.last_used_at = time.time()
-                self._conns.move_to_end(code)
+            conn.active -= 1
+            conn.last_used_at = time.time()
+            if self._conns.get(conn.country.code) is conn:
+                self._conns.move_to_end(conn.country.code)
 
     # ------------------------------------------------------------------ lifecycle
     async def ensure(self, code: str) -> Connection:
         """Return a live tunnel for ``code``, building it (and evicting LRU) if needed."""
         country = self._countries[code]
 
-        # Fast path: already connected -> touch and return.
+        # Fast path: already connected -> acquire and return.
         async with self._lock:
             conn = self._conns.get(code)
             if conn is not None:
+                conn.active += 1
                 conn.last_used_at = time.time()
                 self._conns.move_to_end(code)
                 return conn
@@ -89,14 +102,24 @@ class ConnectionManager:
             async with self._lock:
                 conn = self._conns.get(code)
                 if conn is not None:
+                    conn.active += 1
                     conn.last_used_at = time.time()
                     self._conns.move_to_end(code)
                     return conn
-                # Evict least-recently-used tunnels until there's room for one more.
+                # Evict least-recently-used *idle* tunnels to make room. Active
+                # tunnels are never evicted; pick victims before mutating so we
+                # never leave a tunnel popped-but-not-torn-down.
                 evicted: list[Connection] = []
-                while len(self._conns) + 1 > self.config.max_connections:
-                    _, victim = self._conns.popitem(last=False)
-                    evicted.append(victim)
+                needed = len(self._conns) + 1 - self.config.max_connections
+                if needed > 0:
+                    evicted = [c for c in self._conns.values() if c.active == 0][:needed]
+                    if len(evicted) < needed:
+                        raise CapacityError(
+                            f"pool full ({self.config.max_connections}) and all "
+                            f"tunnels busy; cannot bring up '{code}'"
+                        )
+                    for victim in evicted:
+                        del self._conns[victim.country.code]
 
             for victim in evicted:
                 log.info("evicting LRU tunnel %s to make room for %s",
@@ -112,6 +135,7 @@ class ConnectionManager:
             conn = Connection(country=country, tunnel=tunnel, connected_at=now, last_used_at=now)
             async with self._lock:
                 self._conns[code] = conn
+                conn.active += 1
             return conn
 
     async def disconnect_all(self) -> int:
@@ -162,7 +186,7 @@ class ConnectionManager:
             async with self._lock:
                 expired = [
                     conn for code, conn in self._conns.items()
-                    if now - conn.last_used_at > self.config.idle_timeout
+                    if conn.active == 0 and now - conn.last_used_at > self.config.idle_timeout
                 ]
                 for conn in expired:
                     del self._conns[conn.country.code]
