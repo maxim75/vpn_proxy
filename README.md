@@ -79,22 +79,80 @@ curl localhost:4200/connections
 curl -X POST localhost:4200/disconnect
 ```
 
-## Verify routing
+## Testing the proxy with curl
+
+The service speaks the standard HTTP-proxy protocol, so point `curl` at a
+country's port with `-x` (or `--proxy`). Each port maps to a country per your
+`config.yaml`.
+
+### Check the exit IP / country
 
 ```bash
-# Should report a German IP, then a Polish IP:
+# Germany (4201) should return a German IP; Poland (4202) a Polish IP:
 curl -x http://localhost:4201 https://api.ipify.org ; echo
 curl -x http://localhost:4202 https://api.ipify.org ; echo
 
-# Active tunnels:
-curl -s localhost:4200/connections | jq
+# Without a proxy you get your real IP — compare against the above:
+curl https://api.ipify.org ; echo
 ```
+
+Confirm the geolocation/country, not just the IP:
+
+```bash
+curl -x http://localhost:4201 https://ipinfo.io/json    # expect "country": "DE"
+curl -x http://localhost:4202 https://ipinfo.io/json    # expect "country": "PL"
+```
+
+### HTTP and HTTPS both work
+
+```bash
+curl -x http://localhost:4201 http://example.com/         # plain HTTP proxying
+curl -x http://localhost:4201 https://example.com/        # HTTPS via CONNECT tunnel
+```
+
+### Lazy bring-up and reuse (timing)
+
+The first request to a country brings the WireGuard tunnel up (slower); later
+requests reuse the live tunnel (fast):
+
+```bash
+time curl -s -x http://localhost:4201 https://api.ipify.org >/dev/null   # first: slower
+time curl -s -x http://localhost:4201 https://api.ipify.org >/dev/null   # second: fast
+```
+
+### Inspect and reset via the API
+
+```bash
+curl -s localhost:4200/connections | jq     # tunnels currently up
+curl -s localhost:4200/countries  | jq      # configured countries -> ports
+curl -X POST localhost:4200/disconnect      # tear everything down
+```
+
+### Debugging a request
+
+```bash
+# -v shows the CONNECT handshake and the proxy's response codes:
+curl -v -x http://localhost:4201 https://api.ipify.org
+```
+
+If a request hangs or errors:
+
+```bash
+docker compose logs -f vpn-proxy                       # watch tunnel bring-up / errors
+docker compose exec vpn-proxy ip netns list            # ns-de / ns-pl present while active
+docker compose exec vpn-proxy wg show                  # WireGuard handshake status
+```
+
+(`podman compose …` if you deploy with Podman.)
+
+### Behavioural checks
 
 - **LRU eviction**: set `max_connections: 2`, hit three countries; the oldest
   drops off `/connections`.
-- **Idle reap**: hit one country, wait past `idle_timeout`, it auto-disconnects.
-- **Namespace sanity** (inside the container): `docker compose exec vpn-proxy ip netns list`
-  shows `ns-de` / `ns-pl` while active.
+- **Idle reap**: hit one country, wait past `idle_timeout`, it auto-disconnects
+  (watch it disappear from `/connections`).
+- **Namespace sanity**: `ip netns list` (above) shows a namespace per active
+  country and they vanish after disconnect/reap.
 
 ## Notes / scope
 
