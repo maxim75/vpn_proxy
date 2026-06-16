@@ -15,7 +15,7 @@ Usage:
     PROTON_USERNAME=you@example.com PROTON_PASSWORD=... \
         python tools/gen_config.py --countries de,pl,us --out config.yaml
 
-Install (Proton packages live on their GitLab registry, not PyPI):
+Install with uv (Proton packages live on their GitLab registry, not PyPI):
     see tools/requirements.txt
 
 Caveat: the exact VPNSession construction can vary across library versions; the
