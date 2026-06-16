@@ -174,18 +174,28 @@ async def _login_and_fetch(username: str, password: str, twofa_getter) -> list[d
         sys.modules.setdefault("proton.session.srp._ctsrp", None)
 
     from proton.session.api import Session
-    from proton.session.exceptions import ProtonAPI2FANeeded
+    from proton.session.exceptions import ProtonAPI2FANeeded, ProtonAPINotReachable
 
     session = Session(appversion=APPVERSION, user_agent=USER_AGENT)
-    if not await session.async_authenticate(username, password):
-        raise SystemExit("login failed (check username / password)")
-
     try:
-        data = await session.async_api_request("/vpn/logicals")
-    except ProtonAPI2FANeeded:
-        if not await session.async_validate_2fa_code(twofa_getter()):
-            raise SystemExit("2FA validation failed")
-        data = await session.async_api_request("/vpn/logicals")
+        if not await session.async_authenticate(username, password):
+            raise SystemExit("login failed (check username / password)")
+
+        try:
+            data = await session.async_api_request("/vpn/logicals")
+        except ProtonAPI2FANeeded:
+            if not await session.async_validate_2fa_code(twofa_getter()):
+                raise SystemExit("2FA validation failed")
+            data = await session.async_api_request("/vpn/logicals")
+    except ProtonAPINotReachable as exc:
+        raise SystemExit(
+            f"could not reach the Proton API ({exc}).\n"
+            "This usually means the network is intercepting TLS (a corporate "
+            "firewall/proxy, e.g. FortiGate). proton-core pins Proton's "
+            "certificate and refuses to authenticate through a man-in-the-middle.\n"
+            "Run this tool from a network without TLS inspection (home Wi-Fi or a "
+            "phone hotspot)."
+        )
 
     return data.get("LogicalServers", [])
 
