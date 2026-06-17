@@ -17,13 +17,10 @@ services:
     sysctls:
       - net.ipv4.ip_forward=1
     ports:
-      - "4200:4200"  
-      - "4201:4201"   
-      - "4202:4202"   
-      - "4203:4203"   
-      - "4204:4204"   
-      - "4205:4205"
-      # Add one published port per country you configure in config.yaml.
+      # 4200 = control API; 4201+ = one proxy port per country in config.yaml.
+      # Widen this range as you add countries (host and container ranges must
+      # be equal-sized).
+      - "4200-4205:4200-4205"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
     restart: unless-stopped

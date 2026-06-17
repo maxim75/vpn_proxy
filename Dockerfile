@@ -19,10 +19,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# uv: fast resolver/installer. Install the locked runtime deps into a project
+# venv at /app/.venv. --frozen requires uv.lock to be up to date; --no-dev skips
+# dev/non-default groups.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-cache
 
 COPY app ./app
+
+# Put the synced venv first on PATH so `python` resolves to it.
+ENV PATH="/app/.venv/bin:$PATH"
 
 # config.yaml is provided at runtime via a bind mount (see docker-compose.yml).
 ENV CONFIG_PATH=/app/config.yaml \

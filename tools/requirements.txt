@@ -1,0 +1,16 @@
+# Dependencies for tools/gen_config.py ONLY — not used by the proxy runtime.
+#
+# proton-core is Proton's SRP-auth + REST client. IMPORTANT: the `proton-core`
+# name on PyPI is an empty placeholder (v0.0.1, no files) — do NOT install it
+# from PyPI. Install the real package from Proton's GitHub:
+#
+#   uv pip install -r tools/requirements.txt
+#
+# It needs the `gpg` binary at runtime (it verifies Proton's signed SRP modulus):
+#   macOS:  brew install gnupg
+#   Debian: apt-get install gnupg
+#
+# We intentionally do NOT use proton-vpn-api-core: it is Linux-only (hard-depends
+# on pygobject / pycairo / proton-vpn-local-agent). gen_config.py talks to
+# /vpn/logicals directly via proton-core, so it works on macOS too.
+proton-core @ git+https://github.com/ProtonVPN/python-proton-core.git

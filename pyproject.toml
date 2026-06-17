@@ -1,0 +1,23 @@
+[project]
+name = "vpn-proxy"
+version = "0.1.0"
+description = "ProtonVPN per-country HTTP proxy: one HTTP proxy port per country, routed through a per-country WireGuard tunnel."
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.115.6",
+    "uvicorn==0.34.0",
+    "pydantic==2.10.4",
+    "PyYAML==6.0.2",
+]
+
+[tool.uv]
+# This is a deployable application, not a library — uv only manages the venv and
+# dependencies, it does not build/install the project itself.
+package = false
+
+# NOTE: the host-side config generator (tools/gen_config.py) needs proton-core,
+# installed from Proton's GitHub (the PyPI name is an empty placeholder). It is
+# intentionally NOT a project/locked dependency. Install it on top of the synced
+# environment when needed:
+#   uv pip install -r tools/requirements.txt
+# See tools/requirements.txt for details (and the gpg binary requirement).

@@ -44,6 +44,73 @@ ProtonVPN account (Account → **WireGuard configuration** → download a `.conf
 A single client private key works across servers; you only need each server's
 endpoint + public key per country.
 
+### Generating country entries from the live server list
+
+Filling in `endpoint` + `server_public_key` by hand doesn't scale. The host-side
+helper `tools/gen_config.py` logs into Proton, fetches the live WireGuard server
+list (`GET /vpn/logicals`), picks the fastest server per country, and writes the
+`countries:` entries for you. It does **not** touch `client_private_key` — keep
+reusing the already-registered key from a dashboard `.conf`.
+
+It depends only on [`proton-core`](https://github.com/ProtonVPN/python-proton-core)
+(Proton's SRP-auth + REST client), which is **not** installed by `uv sync`.
+
+> The `proton-*` names on PyPI are empty placeholders — install `proton-core`
+> from GitHub, as `tools/requirements.txt` does. The heavier
+> `proton-vpn-api-core` is **Linux-only** (pulls `pygobject` / `pycairo` /
+> `proton-vpn-local-agent`), so this tool talks to `/vpn/logicals` directly and
+> runs on macOS too.
+
+```bash
+brew install gnupg                          # proton-core verifies a signed SRP modulus via gpg
+                                            # (Debian: apt-get install gnupg)
+uv pip install -r tools/requirements.txt    # pulls real proton-core from GitHub
+
+PROTON_USERNAME=you@example.com PROTON_PASSWORD='...' \
+  uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
+```
+
+It prompts for a 2FA code if your account has it enabled. Proxy ports are
+assigned sequentially from `4201` (existing ports are preserved when updating an
+existing `config.yaml`); remember to publish each new port in `docker-compose.yml`.
+
+> If the API returns code `5003` ("app no longer supported"), set
+> `PROTON_APPVERSION` to a currently-accepted value and rerun.
+
+#### Session-token mode (when login hits a CAPTCHA)
+
+Proton's anti-abuse can block headless username/password logins with a CAPTCHA
+(error `9001`), which can't be solved from a CLI. Instead, reuse an existing
+browser session — this path uses **only the standard library** (no `proton-core`).
+
+The Proton web app authenticates by **cookie** (there is no `Authorization`
+header to copy), so take the access token from the cookie:
+
+1. Log in at <https://account.proton.me> in a browser.
+2. DevTools → **Application** → **Cookies** → `https://account.proton.me`.
+3. Find the cookie named **`AUTH-<UID>`**: the part after `AUTH-` is your
+   `PROTON_UID`, and the cookie's **Value** is your `PROTON_ACCESS_TOKEN`.
+
+```bash
+PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<AUTH-cookie-value> \
+  uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
+```
+
+If that's rejected, copy the whole `Cookie:` request header (Network tab → any
+API request) and pass it as `PROTON_COOKIE` instead:
+
+```bash
+PROTON_UID=<uid> PROTON_COOKIE='AUTH-...=...; ...' \
+  uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
+```
+
+Run it on a network that isn't intercepting TLS (proton-core's pinning is bypassed
+here, so a corporate-MITM network would otherwise feed forged data).
+
+> Both networks bite: a TLS-inspecting corporate firewall breaks the pinned login,
+> while shared mobile-hotspot IPs tend to trigger the CAPTCHA. A residential
+> network usually avoids both — or use session-token mode from anywhere clean.
+
 Global settings:
 
 - `max_connections` — maximum simultaneous tunnels (default `3`).
@@ -157,7 +224,8 @@ docker compose exec vpn-proxy wg show                  # WireGuard handshake sta
 ## Notes / scope
 
 - No proxy authentication — intended for a trusted/internal network.
-- Static config only (no dynamic Proton server-list fetching).
+- Static config at runtime; `config.yaml` can be (re)generated from the live
+  Proton server list with `tools/gen_config.py` (see above).
 - IPv4 egress.
 - Requires `CAP_NET_ADMIN` + `CAP_SYS_ADMIN` and `/dev/net/tun`. Namespaces are
   entered with `nsenter --net` (not `ip netns exec`) so no `/sys` remount is

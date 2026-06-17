@@ -3,3 +3,4 @@ __pycache__/
 .venv/
 # Local config holds ProtonVPN private keys — never commit it.
 config.yaml
+_config.yaml
