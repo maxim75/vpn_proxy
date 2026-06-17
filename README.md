@@ -81,16 +81,26 @@ existing `config.yaml`); remember to publish each new port in `docker-compose.ym
 
 Proton's anti-abuse can block headless username/password logins with a CAPTCHA
 (error `9001`), which can't be solved from a CLI. Instead, reuse an existing
-browser session — this path uses **only the standard library** (no `proton-core`):
+browser session — this path uses **only the standard library** (no `proton-core`).
+
+The Proton web app authenticates by **cookie** (there is no `Authorization`
+header to copy), so take the access token from the cookie:
 
 1. Log in at <https://account.proton.me> in a browser.
-2. Open DevTools → **Network**, then open **ProtonVPN → Downloads (WireGuard
-   configuration)** to trigger an API request.
-3. Click any request and copy two request headers: `x-pm-uid` and `authorization`
-   (just the part after `Bearer `).
+2. DevTools → **Application** → **Cookies** → `https://account.proton.me`.
+3. Find the cookie named **`AUTH-<UID>`**: the part after `AUTH-` is your
+   `PROTON_UID`, and the cookie's **Value** is your `PROTON_ACCESS_TOKEN`.
 
 ```bash
-PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<token> \
+PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<AUTH-cookie-value> \
+  uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
+```
+
+If that's rejected, copy the whole `Cookie:` request header (Network tab → any
+API request) and pass it as `PROTON_COOKIE` instead:
+
+```bash
+PROTON_UID=<uid> PROTON_COOKIE='AUTH-...=...; ...' \
   uv run python tools/gen_config.py --countries de,pl,us --out config.yaml
 ```
 

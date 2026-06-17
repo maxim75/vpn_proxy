@@ -16,13 +16,21 @@ Usage (headless login):
         python tools/gen_config.py --countries de,pl,us --out config.yaml
 
 Usage (session-token mode — no proton-core, sidesteps CAPTCHA/2FA):
-    Proton's anti-abuse may block headless logins with a CAPTCHA. Instead, log in
-    at https://account.proton.me in a browser, open DevTools -> Network, visit
-    "ProtonVPN -> Downloads (WireGuard configuration)" to trigger an API call,
-    click any request and copy the request headers `x-pm-uid` and `authorization`
-    (the part after "Bearer "). Then:
+    Proton's anti-abuse may block headless logins with a CAPTCHA. Instead, reuse a
+    browser session. The Proton web app authenticates by COOKIE (there is no
+    Authorization header), so grab the access token from the cookie:
+      1. Log in at https://account.proton.me.
+      2. DevTools -> Application -> Cookies -> https://account.proton.me.
+      3. Find the cookie named `AUTH-<UID>`: the part after `AUTH-` is your UID,
+         and the cookie's Value is your access token.
 
-    PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<token> \
+    PROTON_UID=<uid> PROTON_ACCESS_TOKEN=<AUTH-cookie-value> \
+        python tools/gen_config.py --countries de,pl,us --out config.yaml
+
+    If that is rejected, copy the whole `Cookie:` request header (Network tab, any
+    API request) and pass it instead:
+
+    PROTON_UID=<uid> PROTON_COOKIE='AUTH-...=...; ...' \
         python tools/gen_config.py --countries de,pl,us --out config.yaml
 
     This calls /vpn/logicals directly with stdlib only — run it on a network that
@@ -231,24 +239,34 @@ def _ssl_context():
         return ssl.create_default_context()
 
 
-def fetch_logicals_with_token(uid: str, access_token: str) -> list[dict]:
+def fetch_logicals_with_token(uid: str, access_token: str | None = None,
+                              cookie: str | None = None) -> list[dict]:
     """Fetch /vpn/logicals directly using an existing Proton session.
 
-    Uses only the standard library (no proton-core, no SRP, no CAPTCHA). The
-    caller supplies a UID + access token copied from a logged-in browser session.
-    Must run on a network that is not intercepting TLS.
+    Uses only the standard library (no proton-core, no SRP, no CAPTCHA). Auth is
+    supplied from a logged-in browser session as either:
+      * ``access_token`` — the value of the ``AUTH-<UID>`` cookie, sent as a
+        Bearer token, or
+      * ``cookie`` — a raw ``Cookie`` request header copied from DevTools.
+    The Proton web app authenticates by cookie (no Authorization header), so the
+    access token is the ``AUTH-<UID>`` cookie's value. Run on a network that is
+    not intercepting TLS.
     """
     import json
     import urllib.error
     import urllib.request
 
-    req = urllib.request.Request(LOGICALS_URL, headers={
+    headers = {
         "x-pm-uid": uid,
-        "Authorization": f"Bearer {access_token}",
         "x-pm-appversion": APPVERSION,
         "User-Agent": USER_AGENT,
         "Accept": "application/vnd.protonmail.v1+json",
-    })
+    }
+    if access_token:
+        headers["Authorization"] = f"Bearer {access_token}"
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(LOGICALS_URL, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
             data = json.load(resp)
@@ -289,9 +307,10 @@ def main(argv: list[str] | None = None) -> int:
 
     uid = os.environ.get("PROTON_UID")
     access_token = os.environ.get("PROTON_ACCESS_TOKEN")
-    if uid and access_token:
+    cookie = os.environ.get("PROTON_COOKIE")
+    if uid and (access_token or cookie):
         # Session-token mode: skip headless login (and its CAPTCHA/2FA).
-        logicals = fetch_logicals_with_token(uid, access_token)
+        logicals = fetch_logicals_with_token(uid, access_token, cookie)
     else:
         username = os.environ.get("PROTON_USERNAME") or input("Proton username: ")
         password = os.environ.get("PROTON_PASSWORD") or getpass.getpass("Proton password: ")
