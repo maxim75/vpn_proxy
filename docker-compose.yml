@@ -20,7 +20,7 @@ services:
       # 4200 = control API; 4201+ = one proxy port per country in config.yaml.
       # Widen this range as you add countries (host and container ranges must
       # be equal-sized).
-      - "4200-4205:4200-4205"
+      - "4200-4215:4200-4215"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
     restart: unless-stopped
